@@ -1,0 +1,2 @@
+DROP TABLE IF EXISTS link_stats_daily;
+DROP TABLE IF EXISTS links;
