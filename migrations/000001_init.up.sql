@@ -8,8 +8,8 @@ CREATE TABLE IF NOT EXISTS links (
 -- Index for fast lookup by short_code (redirect path)
 CREATE INDEX IF NOT EXISTS idx_links_short_code ON links(short_code);
 
--- Index for deduplication by original URL
-CREATE INDEX IF NOT EXISTS idx_links_original_url ON links(original_url);
+-- Unique constraint for atomic deduplication via INSERT ... ON CONFLICT
+CREATE UNIQUE INDEX IF NOT EXISTS idx_links_original_url ON links(original_url);
 
 CREATE TABLE IF NOT EXISTS link_stats_daily (
     link_id BIGINT NOT NULL REFERENCES links(id) ON DELETE CASCADE,

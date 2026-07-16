@@ -18,6 +18,7 @@ import (
 	rediscache "github.com/LoopLip/highload-url-shortener/internal/repository/cache/rediscache"
 	"github.com/LoopLip/highload-url-shortener/internal/repository/postgres"
 	"github.com/LoopLip/highload-url-shortener/internal/usecase"
+	"github.com/LoopLip/highload-url-shortener/internal/worker"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 	_ "go.uber.org/automaxprocs"
@@ -41,11 +42,21 @@ func main() {
 	}
 	slog.SetDefault(slog.New(logHandler))
 
-	// Connecting to Postgres
+	// Connecting to Postgres with configured connection pool
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	pool, err := pgxpool.New(ctx, cfg.PostgresDSN)
+	poolCfg, err := pgxpool.ParseConfig(cfg.PostgresDSN)
+	if err != nil {
+		slog.Error("failed to parse postgres config", "error", err)
+		os.Exit(1)
+	}
+	poolCfg.MaxConns = 25
+	poolCfg.MinConns = 5
+	poolCfg.MaxConnLifetime = 30 * time.Minute
+	poolCfg.MaxConnIdleTime = 5 * time.Minute
+
+	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
 		slog.Error("failed to connect to postgres", "error", err)
 		os.Exit(1)
@@ -59,7 +70,7 @@ func main() {
 		os.Exit(1)
 	}
 	rdb := redis.NewClient(redisOpts)
-	defer rdb.Close()
+	defer func() { _ = rdb.Close() }()
 
 	// Initialization layers
 	idGen := idgen.NewIDGenerator(1)
@@ -68,10 +79,15 @@ func main() {
 
 	var linkCache cache.LinkCache = rediscache.NewLinkCache(rdb)
 
-	linkUseCase := usecase.NewLinkUseCase(linkRepo, statsRepo, linkCache, idGen)
+	// Click worker pool: 4 workers, 1024 buffered tasks
+	clickProc := worker.NewCacheClickProcessor(linkCache)
+	clickPool := worker.NewClickWorkerPool(4, 1024, clickProc)
+	clickPool.Start(context.Background())
+
+	linkUseCase := usecase.NewLinkUseCase(linkRepo, statsRepo, linkCache, idGen, clickPool)
 
 	handler := httpDelivery.NewHandler(linkUseCase)
-	router := httpDelivery.NewRouter(handler)
+	router, rateLimiter := httpDelivery.NewRouter(handler)
 
 	srv := &http.Server{
 		Addr:         fmt.Sprintf(":%d", cfg.HTTP.Port),
@@ -100,10 +116,19 @@ func main() {
 	ctxShutdown, cancelShutdown := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancelShutdown()
 
+	// 1. Stop HTTP server — no new requests, active handlers finish.
 	if err := srv.Shutdown(ctxShutdown); err != nil {
-		slog.Error("server forced to shutdown", "error", err)
-		os.Exit(1)
+		slog.Error("HTTP server Shutdown error", "error", err)
 	}
 
-	slog.Info("server stopped gracefully")
+	// 2. All handlers completed, nobody calls Submit() anymore. Safe to close channel.
+	clickPool.Stop()
+
+	// 3. Drain remaining click tasks from the buffer, wait for workers to finish.
+	clickPool.WaitForDrain(ctxShutdown)
+
+	// 4. Stop rate limiter cleanup goroutine (least critical, no shared resources).
+	rateLimiter.Stop()
+
+	slog.Info("server exited properly")
 }

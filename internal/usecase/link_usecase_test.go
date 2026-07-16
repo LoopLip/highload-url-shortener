@@ -26,7 +26,7 @@ func TestLinkUseCase_Get_CacheHit(t *testing.T) {
 	mockCache := cacheMocks.NewMockLinkCache(ctrl)
 	gen := idgen.NewIDGenerator(1)
 
-	uc := NewLinkUseCase(mockRepo, nil, mockCache, gen)
+	uc := NewLinkUseCase(mockRepo, nil, mockCache, gen, nil)
 
 	mockCache.EXPECT().GetURL(gomock.Any(), "abc").Return("http://example.com", nil)
 	mockCache.EXPECT().IncrementStats(gomock.Any(), "abc", "127.0.0.1").Return(nil).AnyTimes()
@@ -36,7 +36,7 @@ func TestLinkUseCase_Get_CacheHit(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "http://example.com", url)
 
-	time.Sleep(50 * time.Millisecond) // Ждем фоновые горутины
+	time.Sleep(50 * time.Millisecond) // Allow async tasks to finish.
 }
 
 func TestLinkUseCase_Get_CacheMiss_DBHit(t *testing.T) {
@@ -47,7 +47,7 @@ func TestLinkUseCase_Get_CacheMiss_DBHit(t *testing.T) {
 	mockCache := cacheMocks.NewMockLinkCache(ctrl)
 	gen := idgen.NewIDGenerator(1)
 
-	uc := NewLinkUseCase(mockRepo, nil, mockCache, gen)
+	uc := NewLinkUseCase(mockRepo, nil, mockCache, gen, nil)
 
 	mockCache.EXPECT().GetURL(gomock.Any(), "abc").Return("", cache.ErrLinkNotInCache)
 	mockRepo.EXPECT().GetByShortCode(gomock.Any(), "abc").Return(&domain.Link{ShortCode: "abc", OriginalURL: "http://db.com"}, nil)
@@ -69,7 +69,7 @@ func TestLinkUseCase_Get_CacheMiss_DBNotFound(t *testing.T) {
 	mockCache := cacheMocks.NewMockLinkCache(ctrl)
 	gen := idgen.NewIDGenerator(1)
 
-	uc := NewLinkUseCase(mockRepo, nil, mockCache, gen)
+	uc := NewLinkUseCase(mockRepo, nil, mockCache, gen, nil)
 
 	mockCache.EXPECT().GetURL(gomock.Any(), "abc").Return("", cache.ErrLinkNotInCache)
 	mockRepo.EXPECT().GetByShortCode(gomock.Any(), "abc").Return(nil, repository.ErrLinkNotFound)
@@ -87,13 +87,13 @@ func TestLinkUseCase_Get_SingleflightProtection(t *testing.T) {
 	mockCache := cacheMocks.NewMockLinkCache(ctrl)
 	gen := idgen.NewIDGenerator(1)
 
-	uc := NewLinkUseCase(mockRepo, nil, mockCache, gen)
+	uc := NewLinkUseCase(mockRepo, nil, mockCache, gen, nil)
 
 	mockCache.EXPECT().GetURL(gomock.Any(), "abc").Return("", cache.ErrLinkNotInCache).AnyTimes()
 	mockCache.EXPECT().SetURL(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	mockCache.EXPECT().IncrementStats(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 
-	// Ожидаем ровно 1 вызов к БД
+	// Expect exactly 1 DB call (singleflight deduplication).
 	mockRepo.EXPECT().GetByShortCode(gomock.Any(), "abc").DoAndReturn(func(ctx context.Context, code string) (*domain.Link, error) {
 		time.Sleep(10 * time.Millisecond)
 		return &domain.Link{ShortCode: "abc", OriginalURL: "http://example.com"}, nil
@@ -113,5 +113,5 @@ func TestLinkUseCase_Get_SingleflightProtection(t *testing.T) {
 	}
 
 	wg.Wait()
-	time.Sleep(100 * time.Millisecond) // Даем время фоновым горутинам на запись статистики
+	time.Sleep(100 * time.Millisecond) // Allow async tasks to finish.
 }

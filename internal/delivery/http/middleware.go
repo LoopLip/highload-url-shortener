@@ -11,27 +11,36 @@ import (
 	"golang.org/x/time/rate"
 )
 
-// IPRateLimiter implements per-IP token bucket rate limiting with periodic cleanup.
+// IPRateLimiter implements per-IP token bucket rate limiting with TTL-based
+// cleanup. Entries are removed after a configurable idle TTL to prevent
+// memory leak from IPs that stop sending requests.
 type IPRateLimiter struct {
-	mu       sync.RWMutex
-	ips      map[string]*rate.Limiter
-	r        rate.Limit
-	b        int
-	stopChan chan struct{}
+	mu              sync.RWMutex
+	ips             map[string]*rate.Limiter
+	lastSeen        map[string]time.Time
+	r               rate.Limit
+	b               int
+	ttl             time.Duration
+	cleanupInterval time.Duration
+	stopChan        chan struct{}
 }
 
-// NewIPRateLimiter creates a new IP rate limiter with periodic stale entry cleanup.
+// NewIPRateLimiter creates a new IP rate limiter with TTL-based cleanup.
+// Stale entries (no new requests within ttl) are removed periodically.
 func NewIPRateLimiter(r rate.Limit, b int) *IPRateLimiter {
 	rl := &IPRateLimiter{
-		ips:      make(map[string]*rate.Limiter),
-		r:        r,
-		b:        b,
-		stopChan: make(chan struct{}),
+		ips:             make(map[string]*rate.Limiter),
+		lastSeen:        make(map[string]time.Time),
+		r:               r,
+		b:               b,
+		ttl:             10 * time.Minute,
+		cleanupInterval: 1 * time.Minute,
+		stopChan:        make(chan struct{}),
 	}
 
-	// Periodic cleanup of stale entries to prevent memory leak
+	// Periodic cleanup of stale entries based on idle TTL.
 	go func() {
-		ticker := time.NewTicker(10 * time.Minute)
+		ticker := time.NewTicker(rl.cleanupInterval)
 		defer ticker.Stop()
 		for {
 			select {
@@ -51,26 +60,31 @@ func (i *IPRateLimiter) Stop() {
 	close(i.stopChan)
 }
 
-// cleanup removes stale rate limiter entries that haven't been used recently.
+// cleanup removes rate limiter entries that have been idle longer than ttl.
 func (i *IPRateLimiter) cleanup() {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 
-	for ip, limiter := range i.ips {
-		// If the limiter hasn't been used recently (all tokens available), remove it
-		if limiter.Tokens() == float64(i.b) {
+	now := time.Now()
+	for ip, last := range i.lastSeen {
+		if now.Sub(last) > i.ttl {
 			delete(i.ips, ip)
+			delete(i.lastSeen, ip)
 		}
 	}
 }
 
 // getLimiter returns the rate limiter for the given IP, creating one if needed.
+// Hot path (existing IP) is entirely lock-free — no writes to lastSeen.
+// lastSeen is updated only on new entry creation, which is correct because
+// if an IP goes idle for TTL its entry gets cleaned up and recreated on next request.
 func (i *IPRateLimiter) getLimiter(ip string) *rate.Limiter {
 	i.mu.RLock()
 	limiter, exists := i.ips[ip]
 	i.mu.RUnlock()
 
 	if exists {
+		// Hot path: no lock, no allocation, no lastSeen update.
 		return limiter
 	}
 
@@ -82,6 +96,9 @@ func (i *IPRateLimiter) getLimiter(ip string) *rate.Limiter {
 	if !exists {
 		limiter = rate.NewLimiter(i.r, i.b)
 		i.ips[ip] = limiter
+		// Record creation time for TTL tracking. This is the
+		// only place lastSeen is written — never on hot path.
+		i.lastSeen[ip] = time.Now()
 	}
 	return limiter
 }

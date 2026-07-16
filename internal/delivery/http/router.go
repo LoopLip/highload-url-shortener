@@ -7,7 +7,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func NewRouter(h *Handler) *gin.Engine {
+func NewRouter(h *Handler) (*gin.Engine, *IPRateLimiter) {
 	gin.SetMode(gin.ReleaseMode)
 
 	r := gin.New()
@@ -44,5 +44,5 @@ func NewRouter(h *Handler) *gin.Engine {
 
 	r.GET("/:short_code", RateLimitMiddleware(rateLimiter), h.Redirect)
 
-	return r
+	return r, rateLimiter
 }

@@ -25,7 +25,8 @@ func NewStatsRepository(db *pgxpool.Pool) *StatsRepository {
 	return &StatsRepository{db: db}
 }
 
-// UpdateStatsBatch performs a batch upsert of daily statistics using COPY protocol.
+// UpdateStatsBatch performs a batch upsert of daily statistics using pgx.Batch.
+// Uses a single transaction with a prepared batch to minimize round trips.
 func (r *StatsRepository) UpdateStatsBatch(ctx context.Context, stats []domain.Stats) error {
 	if len(stats) == 0 {
 		return nil
@@ -34,15 +35,7 @@ func (r *StatsRepository) UpdateStatsBatch(ctx context.Context, stats []domain.S
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	tx, err := r.db.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to begin tx: %w", err)
-	}
-	defer func() {
-		if err := tx.Rollback(ctx); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
-			slog.Error("failed to rollback transaction", "error", err)
-		}
-	}()
+	batch := &pgx.Batch{}
 
 	query := `INSERT INTO link_stats_daily (link_id, stat_date, total_clicks, unique_visitors)
 	VALUES ($1, CURRENT_DATE, $2, $3)
@@ -57,14 +50,25 @@ func (r *StatsRepository) UpdateStatsBatch(ctx context.Context, stats []domain.S
 			slog.Warn("failed to decode short code", "short_code", s.ShortCode, "error", err)
 			continue
 		}
+		batch.Queue(query, linkID, s.TotalClicks, s.UniqueClicks)
+	}
 
-		_, err = tx.Exec(ctx, query, linkID, s.TotalClicks, s.UniqueClicks)
+	if batch.Len() == 0 {
+		return nil
+	}
+
+	// SendBatch executes all queued queries in a single round trip.
+	br := r.db.SendBatch(ctx, batch)
+	defer func() { _ = br.Close() }()
+
+	for range batch.Len() {
+		_, err := br.Exec()
 		if err != nil {
-			return fmt.Errorf("failed to execute batch insert: %w", err)
+			return fmt.Errorf("failed to execute batch statement: %w", err)
 		}
 	}
 
-	return tx.Commit(ctx)
+	return nil
 }
 
 // GetStatsByShortCode returns aggregated statistics for a given short code.

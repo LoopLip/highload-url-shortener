@@ -10,6 +10,7 @@ import (
 	"github.com/LoopLip/highload-url-shortener/internal/pkg/idgen"
 	"github.com/LoopLip/highload-url-shortener/internal/repository"
 	"github.com/LoopLip/highload-url-shortener/internal/repository/cache"
+	"github.com/LoopLip/highload-url-shortener/internal/worker"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -20,32 +21,23 @@ type LinkUseCase struct {
 	cache     cache.LinkCache
 	idgen     *idgen.IDGenerator
 	sf        singleflight.Group
+	clickPool *worker.ClickWorkerPool
 }
 
 // NewLinkUseCase creates a new use case instance.
-func NewLinkUseCase(repo repository.LinkRepository, statsRepo repository.StatsRepository, cache cache.LinkCache, idgen *idgen.IDGenerator) *LinkUseCase {
+func NewLinkUseCase(repo repository.LinkRepository, statsRepo repository.StatsRepository, cache cache.LinkCache, idgen *idgen.IDGenerator, clickPool *worker.ClickWorkerPool) *LinkUseCase {
 	return &LinkUseCase{
 		repo:      repo,
 		statsRepo: statsRepo,
 		cache:     cache,
 		idgen:     idgen,
+		clickPool: clickPool,
 	}
 }
 
 // Create creates a new short link. If URL already exists, returns existing link.
+// Uses atomic INSERT ... ON CONFLICT to prevent race conditions on concurrent creation.
 func (uc *LinkUseCase) Create(ctx context.Context, originalURL string) (*domain.Link, error) {
-	existingLink, err := uc.repo.GetByOriginalURL(ctx, originalURL)
-	if err != nil && !errors.Is(err, repository.ErrLinkNotFound) {
-		return nil, err
-	}
-	if existingLink != nil {
-		// Warm up cache with existing link
-		if err := uc.cache.SetURL(ctx, existingLink.ShortCode, existingLink.OriginalURL); err != nil {
-			slog.Warn("failed to warm up cache", "short_code", existingLink.ShortCode, "error", err)
-		}
-		return existingLink, nil
-	}
-
 	id, shortCode, err := uc.idgen.Generate()
 	if err != nil {
 		return nil, err
@@ -58,16 +50,17 @@ func (uc *LinkUseCase) Create(ctx context.Context, originalURL string) (*domain.
 		CreatedAt:   time.Now().UTC(),
 	}
 
-	if err := uc.repo.Create(ctx, link); err != nil {
+	result, err := uc.repo.CreateOrGet(ctx, link)
+	if err != nil {
 		return nil, err
 	}
 
-	// Populate cache after creation
-	if err := uc.cache.SetURL(ctx, link.ShortCode, link.OriginalURL); err != nil {
-		slog.Warn("failed to set cache after creation", "short_code", link.ShortCode, "error", err)
+	// Populate cache with the result (either newly created or existing)
+	if err := uc.cache.SetURL(ctx, result.ShortCode, result.OriginalURL); err != nil {
+		slog.Warn("failed to set cache after creation", "short_code", result.ShortCode, "error", err)
 	}
 
-	return link, nil
+	return result, nil
 }
 
 // Get retrieves the original URL and asynchronously increments analytics.
@@ -109,15 +102,17 @@ func (uc *LinkUseCase) Get(ctx context.Context, shortCode, clientIP string) (str
 	return val.(string), nil
 }
 
-// asyncIncrementStats records click stats asynchronously in Redis to avoid blocking the redirect.
+// asyncIncrementStats records click stats asynchronously via the worker pool.
+// This avoids blocking the HTTP redirect and prevents fire-and-forget goroutines.
+// If clickPool is nil (e.g., in tests), stats are skipped.
 func (uc *LinkUseCase) asyncIncrementStats(shortCode, clientIP string) {
-	go func() {
-		statsCtx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-		defer cancel()
-		if err := uc.cache.IncrementStats(statsCtx, shortCode, clientIP); err != nil {
-			slog.Warn("failed to increment stats", "short_code", shortCode, "error", err)
-		}
-	}()
+	if uc.clickPool == nil {
+		return
+	}
+	uc.clickPool.Submit(worker.ClickTask{
+		ShortCode: shortCode,
+		ClientIP:  clientIP,
+	})
 }
 
 // GetStats returns aggregated statistics for a short link.

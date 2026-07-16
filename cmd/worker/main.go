@@ -47,7 +47,7 @@ func main() {
 		os.Exit(1)
 	}
 	rdb := redis.NewClient(redisOpts)
-	defer rdb.Close()
+	defer func() { _ = rdb.Close() }()
 
 	// Dependency Injection
 	statsRepo := postgres.NewStatsRepository(pool)

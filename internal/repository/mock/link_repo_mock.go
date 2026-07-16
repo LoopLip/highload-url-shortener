@@ -50,6 +50,21 @@ func (mr *MockLinkRepositoryMockRecorder) Create(ctx, link any) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Create", reflect.TypeOf((*MockLinkRepository)(nil).Create), ctx, link)
 }
 
+// CreateOrGet mocks base method.
+func (m *MockLinkRepository) CreateOrGet(ctx context.Context, link *domain.Link) (*domain.Link, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CreateOrGet", ctx, link)
+	ret0, _ := ret[0].(*domain.Link)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// CreateOrGet indicates an expected call of CreateOrGet.
+func (mr *MockLinkRepositoryMockRecorder) CreateOrGet(ctx, link any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateOrGet", reflect.TypeOf((*MockLinkRepository)(nil).CreateOrGet), ctx, link)
+}
+
 // GetByOriginalURL mocks base method.
 func (m *MockLinkRepository) GetByOriginalURL(ctx context.Context, originalURL string) (*domain.Link, error) {
 	m.ctrl.T.Helper()

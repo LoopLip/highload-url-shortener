@@ -35,12 +35,6 @@ func (h *Handler) Create(c *gin.Context) {
 		return
 	}
 
-	idempotencyKey := c.GetHeader("Idempotency-Key")
-	if idempotencyKey == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Idempotency-Key header is required"})
-		return
-	}
-
 	link, err := h.uc.Create(c.Request.Context(), req.OriginalURL)
 	if err != nil {
 		slog.Error("failed to create link", "error", err)

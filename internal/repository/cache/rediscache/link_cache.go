@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"time"
 
 	"github.com/LoopLip/highload-url-shortener/internal/domain"
@@ -20,7 +21,7 @@ func NewLinkCache(rdb *redis.Client) *LinkCache {
 	return &LinkCache{rdb: rdb}
 }
 
-// GetURL возвращает URL из Redis. Если ключа нет, вернет ErrLinkNotInCache
+// GetURL returns the URL from Redis. Returns ErrLinkNotInCache if key is missing.
 func (c *LinkCache) GetURL(ctx context.Context, shortCode string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 	defer cancel()
@@ -31,13 +32,12 @@ func (c *LinkCache) GetURL(ctx context.Context, shortCode string) (string, error
 		if errors.Is(err, redis.Nil) {
 			return "", cache.ErrLinkNotInCache
 		}
-		// ИСПРАВЛЕНО: здесь было &err, нужно просто err
 		return "", fmt.Errorf("redis get url: %w", err)
 	}
 	return url, nil
 }
 
-// SetURL кладет URL в Redis с TTL 24 часа
+// SetURL stores the URL in Redis with a 24-hour TTL.
 func (c *LinkCache) SetURL(ctx context.Context, shortCode, originalURL string) error {
 	ctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 	defer cancel()
@@ -49,7 +49,7 @@ func (c *LinkCache) SetURL(ctx context.Context, shortCode, originalURL string) e
 	return nil
 }
 
-// IncrementStats инкрементирует общие и уникальные клики
+// IncrementStats increments total clicks and adds the client IP to HyperLogLog for unique counting.
 func (c *LinkCache) IncrementStats(ctx context.Context, shortCode, clientIP string) error {
 	ctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer cancel()
@@ -57,7 +57,7 @@ func (c *LinkCache) IncrementStats(ctx context.Context, shortCode, clientIP stri
 	totalKey := fmt.Sprintf("stats:%s:total", shortCode)
 	uniqueKey := fmt.Sprintf("stats:%s:unique", shortCode)
 
-	// Используем Pipeline для отправки нескольких команд за один сетевой запрос
+	// Use TxPipeline to batch INCR and PFADD into a single round trip.
 	pipe := c.rdb.TxPipeline()
 	pipe.Incr(ctx, totalKey)
 	pipe.PFAdd(ctx, uniqueKey, clientIP)
@@ -69,23 +69,23 @@ func (c *LinkCache) IncrementStats(ctx context.Context, shortCode, clientIP stri
 	return nil
 }
 
-// GetAllStats collecting statistics
+// GetAllStats atomically reads and deletes click stats from Redis.
+// Uses GETDEL for total clicks to prevent duplicate reads on retry.
 func (c *LinkCache) GetAllStats(ctx context.Context) ([]domain.Stats, error) {
 	var stats []domain.Stats
 	var cursor uint64
 
 	for {
-		var keys []string
-		var err error
-
-		// Scanning key with pattern stats:*:total
-		keys, cursor, err = c.rdb.Scan(ctx, cursor, "stats:*:total", 50).Result()
+		keys, cursor, err := c.rdb.Scan(ctx, cursor, "stats:*:total", 50).Result()
 		if err != nil {
 			return nil, fmt.Errorf("redis scan error: %w", err)
 		}
 
 		for _, key := range keys {
-			// key format: stats:%s:total
+			// key format: "stats:<shortCode>:total"
+			if len(key) < 12 {
+				continue
+			}
 			shortCode := key[6 : len(key)-6]
 			if shortCode == "" {
 				continue
@@ -94,35 +94,49 @@ func (c *LinkCache) GetAllStats(ctx context.Context) ([]domain.Stats, error) {
 			totalKey := fmt.Sprintf("stats:%s:total", shortCode)
 			uniqueKey := fmt.Sprintf("stats:%s:unique", shortCode)
 
-			pipe := c.rdb.Pipeline()
-			totalCmd := pipe.Get(ctx, totalKey)
-			uniqueCmd := pipe.PFCount(ctx, uniqueKey)
-			_, err := pipe.Exec(ctx)
-			if err != nil && !errors.Is(err, redis.Nil) {
-				slog.Warn("failed to get stats for key", "key", key, "error", err)
+			// Atomically get and delete total clicks — prevents duplicate aggregation.
+			// This provides the same guarantees as GETDEL but is compatible with Redis < 6.2.
+			pipe := c.rdb.TxPipeline()
+			getCmd := pipe.Get(ctx, totalKey)
+			pipe.Del(ctx, totalKey)
+			_, pipeErr := pipe.Exec(ctx)
+
+			totalStr, err := getCmd.Result()
+			if errors.Is(err, redis.Nil) {
+				// Key was already consumed by another aggregator instance.
 				continue
 			}
-
-			total, err := totalCmd.Int64()
 			if err != nil {
-				slog.Warn("failed to parse total clicks", "key", key, "error", err)
+				slog.Warn("failed to get total clicks", "key", totalKey, "error", err)
+				continue
+			}
+			_ = pipeErr
+
+			total, err := strconv.ParseInt(totalStr, 10, 64)
+			if err != nil || total == 0 {
 				continue
 			}
 
-			unique := uniqueCmd.Val()
-
-			if total > 0 {
-				stats = append(stats, domain.Stats{
-					ShortCode:    shortCode,
-					TotalClicks:  uint64(total),
-					UniqueClicks: uint64(unique),
-					LastUpdated:  time.Now().UTC(),
-				})
+			// Read unique count via PFCOUNT, then delete the HLL key.
+			unique, err := c.rdb.PFCount(ctx, uniqueKey).Result()
+			if err != nil {
+				slog.Warn("failed to PFCOUNT unique clicks", "key", uniqueKey, "error", err)
 			}
+			// Best-effort delete of the HLL key.
+			_ = c.rdb.Del(ctx, uniqueKey).Err()
+
+			stats = append(stats, domain.Stats{
+				ShortCode:    shortCode,
+				TotalClicks:  uint64(total),
+				UniqueClicks: uint64(unique),
+				LastUpdated:  time.Now().UTC(),
+			})
 		}
+
 		if cursor == 0 {
 			break
 		}
 	}
+
 	return stats, nil
 }

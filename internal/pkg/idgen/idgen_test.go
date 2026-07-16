@@ -56,7 +56,7 @@ func TestDecodeBase62(t *testing.T) {
 }
 
 func TestEncodeDecodeBase62_RoundTrip(t *testing.T) {
-	// Проверяем, что Encode -> Decode дает исходное число
+	// Verify that Encode -> Decode returns the original number.
 	numbers := []uint64{0, 1, 61, 62, 9999999, 9223372036854775807}
 	for _, num := range numbers {
 		encoded := EncodeBase62(num)
@@ -99,7 +99,7 @@ func TestIDGenerator_Generate_Uniqueness(t *testing.T) {
 
 	wg.Wait()
 
-	// Проверяем, что сгенерировалось ровно 10000 уникальных ID
+	// Verify exactly 10000 unique IDs were generated.
 	assert.Len(t, ids, workers*countPerWorker)
 }
 

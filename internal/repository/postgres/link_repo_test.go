@@ -17,7 +17,7 @@ import (
 	"github.com/testcontainers/testcontainers-go/wait"
 )
 
-// setupTestDB поднимает реальный Postgres в Docker и накатывает миграции
+// setupTestDB starts a real Postgres in Docker and applies migrations.
 func setupTestDB(t *testing.T) *pgxpool.Pool {
 	t.Helper()
 	ctx := context.Background()
@@ -41,12 +41,12 @@ func setupTestDB(t *testing.T) *pgxpool.Pool {
 	})
 	require.NoError(t, err)
 
-	// Чистим контейнер после теста
+	// Clean up container after the test.
 	t.Cleanup(func() {
 		require.NoError(t, postgresContainer.Terminate(ctx))
 	})
 
-	// Получаем хост и порт для подключения
+	// Get host and mapped port for connection.
 	host, err := postgresContainer.Host(ctx)
 	require.NoError(t, err)
 	port, err := postgresContainer.MappedPort(ctx, "5432")
@@ -54,18 +54,18 @@ func setupTestDB(t *testing.T) *pgxpool.Pool {
 
 	dsn := fmt.Sprintf("postgres://test:test@%s:%s/test_db?sslmode=disable", host, port.Port())
 
-	// Создаем пул соединений
+	// Create connection pool.
 	pool, err := pgxpool.New(ctx, dsn)
 	require.NoError(t, err)
 
-	// Читаем SQL-файл миграции напрямую (обход проблемы кириллицы в URL для golang-migrate)
+	// Read migration SQL directly (avoids path encoding issues with golang-migrate).
 	absPath, err := filepath.Abs("../../../migrations/000001_init.up.sql")
 	require.NoError(t, err)
 
 	schemaSQL, err := os.ReadFile(absPath)
 	require.NoError(t, err)
 
-	// Применяем схему
+	// Apply schema.
 	_, err = pool.Exec(ctx, string(schemaSQL))
 	require.NoError(t, err)
 
@@ -85,7 +85,7 @@ func TestLinkRepository_CreateAndGet(t *testing.T) {
 	repo := NewLinkRepository(pool)
 	ctx := context.Background()
 
-	// Подготавливаем тестовую ссылку
+	// Prepare test link.
 	link := &domain.Link{
 		ID:          123456789,
 		ShortCode:   "aB3xY9",
@@ -93,13 +93,13 @@ func TestLinkRepository_CreateAndGet(t *testing.T) {
 		CreatedAt:   time.Now().UTC().Truncate(time.Second),
 	}
 
-	// Тест Create
+	// Test Create.
 	t.Run("Create Link", func(t *testing.T) {
 		err := repo.Create(ctx, link)
 		require.NoError(t, err)
 	})
 
-	// Тест GetByShortCode
+	// Test GetByShortCode.
 	t.Run("Get By Short Code", func(t *testing.T) {
 		found, err := repo.GetByShortCode(ctx, link.ShortCode)
 		require.NoError(t, err)
@@ -109,14 +109,14 @@ func TestLinkRepository_CreateAndGet(t *testing.T) {
 		assert.WithinDuration(t, link.CreatedAt, found.CreatedAt, time.Second)
 	})
 
-	// Тест GetByOriginalURL
+	// Test GetByOriginalURL.
 	t.Run("Get By Original URL", func(t *testing.T) {
 		found, err := repo.GetByOriginalURL(ctx, link.OriginalURL)
 		require.NoError(t, err)
 		assert.Equal(t, link.ShortCode, found.ShortCode)
 	})
 
-	// Тест на ошибку Not Found
+	// Test Not Found error.
 	t.Run("Get Non-Existent Link", func(t *testing.T) {
 		_, err := repo.GetByShortCode(ctx, "nonexistent")
 		assert.ErrorIs(t, err, repository.ErrLinkNotFound)

@@ -20,7 +20,7 @@ func NewLinkRepository(db *pgxpool.Pool) *LinkRepository {
 	return &LinkRepository{db: db}
 }
 
-// Method inserts new link
+// Create inserts a new link into the database.
 func (r *LinkRepository) Create(ctx context.Context, link *domain.Link) error {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
@@ -33,7 +33,35 @@ func (r *LinkRepository) Create(ctx context.Context, link *domain.Link) error {
 	return nil
 }
 
-// Method for searching links on short code
+// CreateOrGet atomically inserts a link or returns the existing one.
+// Uses INSERT ... ON CONFLICT to prevent race conditions on concurrent creation.
+func (r *LinkRepository) CreateOrGet(ctx context.Context, link *domain.Link) (*domain.Link, error) {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	query := `INSERT INTO links (id, short_code, original_url, created_at)
+	VALUES ($1, $2, $3, $4)
+	ON CONFLICT (original_url) DO NOTHING
+	RETURNING id, short_code, original_url, created_at`
+
+	var result domain.Link
+	err := r.db.QueryRow(ctx, query,
+		link.ID, link.ShortCode, link.OriginalURL, link.CreatedAt,
+	).Scan(&result.ID, &result.ShortCode, &result.OriginalURL, &result.CreatedAt)
+
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			// ON CONFLICT DO NOTHING + RETURNING returns no rows when
+			// another goroutine inserted first. Fall back to SELECT.
+			return r.GetByOriginalURL(ctx, link.OriginalURL)
+		}
+		return nil, fmt.Errorf("failed to create or get link: %w", err)
+	}
+
+	return &result, nil
+}
+
+// GetByShortCode retrieves a link by its short code.
 func (r *LinkRepository) GetByShortCode(ctx context.Context, shortCode string) (*domain.Link, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
@@ -51,7 +79,7 @@ func (r *LinkRepository) GetByShortCode(ctx context.Context, shortCode string) (
 	return &link, nil
 }
 
-// Method for searching links on original url
+// GetByOriginalURL retrieves a link by its original URL.
 func (r *LinkRepository) GetByOriginalURL(ctx context.Context, originalURL string) (*domain.Link, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
